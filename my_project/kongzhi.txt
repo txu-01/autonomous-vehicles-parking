@@ -1,0 +1,466 @@
+from controller import Robot
+import csv, math, os, io, statistics, bisect, math as _m
+
+# ===================== 用户可改参数 =====================
+TIME_STEP = 32
+CSV_PATH  = r"D:\文档\my_project\car_path\car_path_8.csv"
+
+# 车辆参数
+L           = 2.60
+R_WHEEL     = 0.30
+
+# Pure Pursuit 参数（尽量贴路径）
+LD_BASE     = 0.25   # 基础前瞻距离
+LD_KV       = 0.04   # 随速度变化的前瞻系数
+MAX_STEER   = 0.60
+
+# 速度控制：整体缩放 + 参考速度重建
+V_SCALE     = 1.00   # 整体速度缩放因子（>1 更快，<1 更慢）
+LOG_DT      = 0.032  # 录制轨迹时的 TIME_STEP/1000（秒）‼️ 按录制脚本确认
+V_MIN_REF   = 0.25   # 参考速度下限（避免太慢）
+V_MAX_REF   = 2.00   # 参考速度上限（避免异常尖峰）
+
+V_MAX       = 1.80   # 实际运行的速度上限
+ACC_MAX     = 0.80   # 允许更快加速/减速
+STOP_DIST   = 0.40   # 只在离终点 0.4m 内明显减速（用于平滑刹车）
+END_EPS     = 0.10   # 这里不再直接用于判停，只用于日志含义
+
+# 终点对准：在这段距离内直接盯着最后一个点
+FINAL_ALIGN_DIST = 1.0   # 距终点 <= 1m 时进入“终点精确对准”模式
+
+# 起步吸附首点（默认关）
+CATCH_FIRST       = False
+REACH_FIRST_EPS   = 0.30
+CATCH_SLOW_DIST   = 1.00
+
+# 符号开关
+INVERT_FY         = True    # 左右镜像时改 True/False（如果整体偏到一边可以试着改成 False）
+INVERT_STEER_CMD  = False   # 方向盘反了就改 True
+
+PRINT_EVERY = 1.0
+
+# 设备名
+STEER_LEFT_NAME   = "left_steer"
+STEER_RIGHT_NAME  = "right_steer"
+WHEEL_LEFT_NAME   = "left_front_wheel"
+WHEEL_RIGHT_NAME  = "right_front_wheel"
+GPS_NAME          = "gps"
+IMU_CANDS         = ["inertial unit","inertial_unit","imu","IMU"]
+
+# ===================== CSV 读取 =====================
+def try_open_text(path):
+    for enc in ("utf-8-sig", "gbk"):
+        try:
+            with io.open(path, "r", encoding=enc) as f:
+                return io.StringIO(f.read())
+        except Exception:
+            continue
+    raise RuntimeError(f"CSV 打开失败（编码不兼容）：{path}")
+
+def sniff_delimiter(sample):
+    import csv as _csv
+    s = _csv.Sniffer()
+    try:
+        return s.sniff(sample, delimiters=",;\t ").delimiter
+    except Exception:
+        return ","
+
+def read_csv_points_and_dirs(path):
+    """
+    返回:
+      P: [(x,y,z,yaw), ...]
+      dir_pts: 对应每个点的方向 +1(前进) / -1(倒车)
+    """
+    if not os.path.isfile(path):
+        raise RuntimeError(f"找不到 CSV：{path}")
+    buf = try_open_text(path)
+    head = buf.read(4096); buf.seek(0)
+    delim = sniff_delimiter(head)
+    reader = csv.DictReader(buf, delimiter=delim)
+    need = {"x","y","z","yaw","key"}
+    if not need.issubset({(c or "").strip() for c in (reader.fieldnames or [])}):
+        raise RuntimeError(f"CSV 表头应包含 {need}，实际为：{reader.fieldnames}")
+
+    P = []
+    dir_pts = []
+    for r in reader:
+        try:
+            x   = float(r["x"])
+            y   = float(r["y"])
+            z   = float(r["z"])
+            yaw = float(r["yaw"])
+            key = str(r.get("key","NONE")).strip().upper()
+            if key == "DOWN":
+                d = -1   # 倒车
+            else:
+                d = +1   # 前进（包括 UP、NONE 等）
+            P.append((x,y,z,yaw))
+            dir_pts.append(d)
+        except Exception:
+            continue
+
+    if len(P) < 2:
+        raise RuntimeError("CSV 有效点 < 2。")
+    print(f"[pp] CSV 已加载 {len(P)} 点，前3行：")
+    for i in range(min(3,len(P))):
+        print(f"  #{i}: x={P[i][0]:.3f} y={P[i][1]:.3f} z={P[i][2]:.3f} yaw={P[i][3]:.3f}")
+    return P, dir_pts
+
+# ===================== 工具函数 =====================
+def unwrap(angles):
+    out=[angles[0]]
+    for a in angles[1:]:
+        d=(a-out[-1]+math.pi)%(2*math.pi)-math.pi
+        out.append(out[-1]+d)
+    return out
+
+def body_error(dx, dy, yaw):
+    fx =  math.cos(yaw)*dx + math.sin(yaw)*dy
+    fy = -math.sin(yaw)*dx + math.cos(yaw)*dy
+    return fx, fy
+
+def rot2(theta):
+    c,s = math.cos(theta), math.sin(theta)
+    return ((c,-s),(s,c))
+
+def apply_Rt(x, y, R, t):
+    return (R[0][0]*x + R[0][1]*y + t[0],
+            R[1][0]*x + R[1][1]*y + t[1])
+
+def is_finite_tuple(t):
+    return all(_m.isfinite(v) for v in t)
+
+def project_to_segment(px, py, ax, ay, bx, by):
+    vx,vy = bx-ax, by-ay
+    wx,wy = px-ax, py-ay
+    vv = vx*vx+vy*vy
+    if vv < 1e-12: return (ax,ay), 0.0
+    t = (wx*vx+wy*vy)/vv
+    t = max(0.0, min(1.0, t))
+    return (ax+t*vx, ay+t*vy), t
+
+# ===================== 主程序 =====================
+robot = Robot()
+
+# 设备
+ls  = robot.getDevice(STEER_LEFT_NAME)
+rs  = robot.getDevice(STEER_RIGHT_NAME)
+lw  = robot.getDevice(WHEEL_LEFT_NAME)
+rw  = robot.getDevice(WHEEL_RIGHT_NAME)
+for d in (ls,rs,lw,rw):
+    if d is None:
+        raise RuntimeError("转向/车轮设备名不匹配，请在 Scene Tree 校对名称。")
+lw.setPosition(float("inf")); rw.setPosition(float("inf"))
+lw.setVelocity(0.0);          rw.setVelocity(0.0)
+ls.setPosition(0.0);          rs.setPosition(0.0)
+
+gps = robot.getDevice(GPS_NAME)
+if gps is None:
+    raise RuntimeError(f"找不到 GPS '{GPS_NAME}'")
+gps.enable(TIME_STEP)
+
+imu=None
+for n in IMU_CANDS:
+    try:
+        dev = robot.getDevice(n)
+        if dev:
+            dev.enable(TIME_STEP); imu=dev; print(f"[pp] 使用 IMU: {n}")
+            break
+    except:
+        pass
+
+# 等待传感器就绪
+def wait_sensors():
+    print("[pp] 等待 GPS/IMU 就绪…")
+    ok_gps = False
+    for _ in range(500):
+        if robot.step(TIME_STEP) == -1:
+            break
+        gv = gps.getValues()
+        ok_gps = is_finite_tuple(gv)
+        if ok_gps:
+            break
+    if not ok_gps:
+        raise RuntimeError("GPS 仍未就绪（值为 NaN），请检查设备或多给几步时间。")
+
+wait_sensors()
+gx, gy, gz = gps.getValues()
+print(f"[pp] GPS_now=({gx:.3f},{gy:.3f},{gz:.3f})")
+
+# 读取 CSV + 方向
+P, dir_pts = read_csv_points_and_dirs(CSV_PATH)
+
+# 固定平面为 xy（你的路径 x,y 在地面，z 是高度）
+pts_csv  = [(p[0], p[1]) for p in P]
+yaws_csv = unwrap([p[3] for p in P])
+
+print(f"[pp] CSV首点: x={P[0][0]:.3f}, y={P[0][1]:.3f}, z={P[0][2]:.3f}")
+print(f"[pp] CSV尾点: x={P[-1][0]:.3f}, y={P[-1][1]:.3f}, z={P[-1][2]:.3f}")
+
+def get_yaw_now():
+    if imu:
+        try:
+            return float(imu.getRollPitchYaw()[2])
+        except Exception:
+            return 0.0
+    return 0.0
+
+yaw_now = get_yaw_now()
+dx0 = pts_csv[1][0] - pts_csv[0][0]
+dy0 = pts_csv[1][1] - pts_csv[0][1]
+yaw_csv0 = math.atan2(dy0, dx0)
+
+USE_DIRECT_CSV = True
+
+if USE_DIRECT_CSV:
+    pts_world = list(pts_csv)
+    print(f"[pp] ✅ 使用 CSV 绝对世界坐标(无变换)")
+
+    dist_to_csv_start = math.hypot(gx - P[0][0], gy - P[0][1])
+    print(f"[pp] 车辆当前位置: ({gx:.3f}, {gy:.3f})")
+    print(f"[pp] CSV 路径起点: ({P[0][0]:.3f}, {P[0][1]:.3f})")
+    print(f"[pp] 到起点距离: {dist_to_csv_start:.3f} m")
+
+    if dist_to_csv_start > 5.0:
+        print(f"[pp] ⚠️ 车辆距 CSV 起点过远({dist_to_csv_start:.1f}m)，建议调整 robot.translation")
+    elif dist_to_csv_start > 1.0:
+        print(f"[pp] ⚠️ 车辆距起点稍远({dist_to_csv_start:.2f}m)，建议靠近起点")
+    else:
+        print(f"[pp] ✅ 车辆位置合适(距起点{dist_to_csv_start:.2f}m)")
+else:
+    R = rot2(0.0)
+    t = (0.0, 0.0)
+    pts_world = [apply_Rt(x,y,R,t) for (x,y) in pts_csv]
+
+print(f"[pp] CSV 起点方向: yaw_csv0={yaw_csv0:+.3f} rad = {yaw_csv0*180/math.pi:+.1f}°")
+if imu:
+    print(f"[pp] 车辆当前朝向: yaw_now={yaw_now:+.3f} rad = {yaw_now*180/math.pi:+.1f}°")
+
+# ======== 弧长表 ========
+s = [0.0]
+for i in range(1, len(pts_world)):
+    dx = pts_world[i][0] - pts_world[i-1][0]
+    dy = pts_world[i][1] - pts_world[i-1][1]
+    ds = math.hypot(dx, dy)
+    if not math.isfinite(ds):
+        ds = 0.0
+    s.append(s[-1]+ds)
+print(f"[pp] 路径总长度 ≈ {s[-1]:.2f} m")
+
+# ======== 参考速度表：按 CSV 间距推算原始速度 ========
+v_ref_seg = []
+for i in range(len(pts_world)-1):
+    dx = pts_world[i+1][0] - pts_world[i][0]
+    dy = pts_world[i+1][1] - pts_world[i][1]
+    dist = math.hypot(dx, dy)
+    v = dist / max(1e-6, LOG_DT)  # v ≈ 距离 / 采样周期
+    v = max(V_MIN_REF, min(V_MAX_REF, v))
+    v_ref_seg.append(v)
+
+v_ref_pts = v_ref_seg + [v_ref_seg[-1]]
+
+def get_v_ref(s_pos):
+    """给定当前弧长 s_pos，插值得到一份参考速度"""
+    k = bisect.bisect_left(s, s_pos)
+    if k <= 0:
+        return v_ref_pts[0]
+    elif k >= len(s):
+        return v_ref_pts[-1]
+    i = k - 1
+    seg_len = (s[i+1] - s[i]) if (s[i+1] > s[i]) else 1e-9
+    ratio = (s_pos - s[i]) / seg_len
+    return (1.0 - ratio)*v_ref_pts[i] + ratio*v_ref_pts[i+1]
+
+# ===================== 状态 =====================
+last_px = last_py = None
+v_est   = 0.0
+v_cmd   = 0.0
+last_print_t = 0.0
+
+s_prog = None          # 路径进度（弧长）
+dir_prog = dir_pts[0]  # 当前采用的方向(+1 前进 / -1 倒车)，直接跟随 CSV
+
+def nearest_s(px, py):
+    """返回 (s0, 最近段索引 idx, 最近距离 dmin)"""
+    best_d = 1e9
+    best_idx = 0
+    best_t = 0.0
+    for i in range(len(pts_world)-1):
+        (qx,qy), tseg = project_to_segment(px,py,
+                                           pts_world[i][0],pts_world[i][1],
+                                           pts_world[i+1][0],pts_world[i+1][1])
+        d = math.hypot(px-qx, py-qy)
+        if d < best_d:
+            best_d = d
+            best_idx = i
+            best_t = tseg
+    s0 = s[best_idx] + best_t * (s[best_idx+1]-s[best_idx])
+    return s0, best_idx, best_d
+
+# ===================== 主循环 =====================
+while robot.step(TIME_STEP) != -1:
+    now = robot.getTime()
+    gx, gy, gz = gps.getValues()
+    if not is_finite_tuple((gx,gy,gz)):
+        continue
+
+    px, py = gx, gy  # 固定 xy 平面
+
+    # 航向
+    if imu:
+        try:
+            cyaw = float(imu.getRollPitchYaw()[2])
+        except Exception:
+            cyaw = 0.0
+    else:
+        if last_px is not None:
+            dx,dy = px-last_px, py-last_py
+            cyaw = math.atan2(dy, dx) if abs(dx)+abs(dy) > 1e-4 else 0.0
+        else:
+            cyaw = 0.0
+
+    # 速度估计（只用于调前瞻距离）
+    if last_px is not None:
+        v_est = math.hypot(px-last_px, py-last_py) / (TIME_STEP/1000.0)
+    last_px, last_py = px, py
+
+    # 当前位置弧长（最近点）
+    s0, seg_idx, d2path = nearest_s(px, py)
+
+    # 路径进度 s_prog
+    if s_prog is None:
+        s_prog = s0
+    else:
+        # 允许 s_prog 适当跟随当前位置变化（这里还是用 max 保证“往前”）
+        s_prog = max(s_prog, s0)
+
+    # 用 s_prog 找当前对应的点索引 → 直接从 CSV 读取方向（这里是关键）
+    k_idx = bisect.bisect_left(s, s_prog)
+    if k_idx <= 0:
+        k_idx = 0
+    elif k_idx >= len(P):
+        k_idx = len(P)-1
+
+    dir_prog = dir_pts[k_idx]     # 不再防抖，直接跟随 key
+    dir_str = "FWD" if dir_prog > 0 else "REV"
+
+    # 距离终点的弧长（用于减速和日志）
+    dist_to_end = max(0.0, s[-1] - s_prog)
+
+    # ======= CSV 弧长走完就停车 =======
+    if s_prog >= s[-1]:
+        v_cmd = 0.0
+        lw.setVelocity(0.0); rw.setVelocity(0.0)
+        ls.setPosition(0.0); rs.setPosition(0.0)
+        if now - last_print_t >= PRINT_EVERY:
+            last_print_t = now
+            print(f"[t={now:5.1f}] ✅ CSV 路径走完，停车 s_prog={s_prog:.2f}/{s[-1]:.2f} d2path={d2path:.2f}")
+        continue
+    # ==================================
+
+    # ==== （可选）起步吸附首点，这里默认关掉 ====
+    if CATCH_FIRST:
+        d_first = math.hypot(px - pts_world[0][0], py - pts_world[0][1])
+        if d_first > REACH_FIRST_EPS:
+            tx, ty = pts_world[0]
+            yaw_use = cyaw
+            fx, fy = body_error(tx-px, ty-py, yaw_use)
+            if INVERT_FY: fy = -fy
+            Ld_eff = max(1e-6, math.hypot(fx, fy))
+            delta = math.atan2(2*L*fy, Ld_eff*Ld_eff)
+            delta = max(-MAX_STEER, min(MAX_STEER, delta))
+            if INVERT_STEER_CMD: delta = -delta
+
+            v_tgt_base = V_SCALE
+            if d_first < CATCH_SLOW_DIST:
+                v_tgt_base *= (d_first / max(1e-6, CATCH_SLOW_DIST))
+            v_tgt_base = min(v_tgt_base, V_MAX)
+            v_tgt = v_tgt_base
+
+            dt = TIME_STEP/1000.0
+            dv_max = ACC_MAX * dt
+            if v_cmd < v_tgt:
+                v_cmd = min(v_cmd + dv_max, v_tgt)
+            else:
+                v_cmd = max(v_cmd - dv_max, v_tgt)
+
+            ls.setPosition(delta); rs.setPosition(delta)
+            w = v_cmd / R_WHEEL
+            lw.setVelocity(w);     rw.setVelocity(w)
+
+            if now - last_print_t >= PRINT_EVERY:
+                last_print_t = now
+                print(f"[t={now:5.1f}] 🎯靠近起点 d={d_first:.2f}m target=({tx:.1f},{ty:.1f}) "
+                      f"pos=({px:.1f},{py:.1f}) fx={fx:.2f} fy={fy:.2f} delta={delta:+.3f} v={v_cmd:.2f}")
+            continue
+
+    # ---- 选取目标点 ----
+    if dist_to_end < FINAL_ALIGN_DIST:
+        # 终点精确对准：直接盯着最后一个点
+        tx, ty = pts_world[-1]
+    else:
+        # 沿弧长前瞻（基于 s_prog）
+        Ld = LD_BASE + LD_KV * v_est
+        target_s = min(max(0.0, s_prog + Ld), s[-1])
+
+        k = bisect.bisect_left(s, target_s)
+        if k <= 0:
+            i, tseg = 0, 0.0
+        elif k >= len(s):
+            i, tseg = len(s)-2, 1.0
+        else:
+            i = k-1
+            seg_len = (s[i+1]-s[i]) if (s[i+1] > s[i]) else 1e-9
+            tseg = (target_s - s[i]) / seg_len
+
+        tx = pts_world[i][0] + tseg*(pts_world[i+1][0]-pts_world[i][0])
+        ty = pts_world[i][1] + tseg*(pts_world[i+1][1]-pts_world[i+1][1] + 0*(pts_world[i+1][1]-pts_world[i][1]))  # 防止笔误
+        # 上一行如果编译不过，可以改成：
+        # ty = pts_world[i][1] + tseg*(pts_world[i+1][1]-pts_world[i][1])
+
+    # 根据当前方向选择“控制用航向”
+    if dir_prog > 0:
+        yaw_use = cyaw          # 前进：车头方向
+    else:
+        yaw_use = cyaw + math.pi  # 倒车：车尾方向
+
+    # 车身坐标系误差
+    fx, fy = body_error(tx-px, ty-py, yaw_use)
+    if INVERT_FY:
+        fy = -fy
+
+    Ld_eff = max(1e-6, math.hypot(fx, fy))
+    delta = math.atan2(2*L*fy, Ld_eff*Ld_eff)
+    delta = max(-MAX_STEER, min(MAX_STEER, delta))
+    if INVERT_STEER_CMD:
+        delta = -delta
+
+    # 速度控制：按参考速度 + 方向
+    v_ref = get_v_ref(s_prog) * V_SCALE
+
+    # 接近终点时减速（但保持至少 40% 的参考速度，不要太慢）
+    if dist_to_end < STOP_DIST:
+        scale = max(0.4, dist_to_end / STOP_DIST)
+        v_ref *= scale
+
+    v_ref = min(v_ref, V_MAX)
+    v_tgt = v_ref if dir_prog > 0 else -v_ref
+
+    # 加速度限制
+    dt = TIME_STEP/1000.0
+    dv_max = ACC_MAX * dt
+    if v_cmd < v_tgt:
+        v_cmd = min(v_cmd + dv_max, v_tgt)
+    else:
+        v_cmd = max(v_cmd - dv_max, v_tgt)
+
+    # 下发控制
+    ls.setPosition(delta); rs.setPosition(delta)
+    w = v_cmd / R_WHEEL
+    lw.setVelocity(w);     rw.setVelocity(w)
+
+    if now - last_print_t >= PRINT_EVERY:
+        last_print_t = now
+        print(f"[t={now:5.1f}] {dir_str} pos=({px:7.2f},{py:7.2f}) "
+              f"s_now={s0:5.1f}/{s[-1]:.1f} s_prog={s_prog:5.1f} "
+              f"d2path={d2path:.2f} delta={delta:+.2f} v={v_cmd:.2f} dist_end={dist_to_end:.2f}")

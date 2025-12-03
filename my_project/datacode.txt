@@ -1,0 +1,165 @@
+from controller import Supervisor
+import random, math, csv, os
+
+# === 配置 ===
+CAR_DEF = "CAR"
+PARKING_DEF = "PARKING_SLOT"
+RANDOM_SPAWN = True
+AREA_SIZE = 30.0
+MIN_POINT_GAP = 0.05
+
+UP_AXIS = 'z'                    # z 是高度轴
+LINE_COLOR = (0.0, 1.0, 0.0)
+FLOAT_HEIGHT = 0.2
+TIME_STEP = 32
+
+# ✅ 保存路径
+CSV_FILE = r"D:\文档\my_project\car_path.csv"
+os.makedirs(os.path.dirname(CSV_FILE), exist_ok=True)
+
+AXIS_INDEX = {'x': 0, 'y': 1, 'z': 2}
+UP_I = AXIS_INDEX[UP_AXIS]
+DIFF_I = 0 if UP_I != 0 else 1
+
+sup = Supervisor()
+
+def get_node(def_name):
+    node = sup.getFromDef(def_name)
+    if node is None:
+        print(f"[path_drawer] ERROR: DEF {def_name} not found.")
+    return node
+
+def get_translation(node):
+    return node.getField("translation").getSFVec3f()
+
+def random_spawn_around(center, size):
+    half = size / 2.0
+    pos = list(center)
+    for idx in range(3):
+        if idx == UP_I:
+            pos[idx] = center[idx]
+        else:
+            pos[idx] = center[idx] + random.uniform(-half, half)
+    return pos
+
+def reset_car_pose(car_node, spawn):
+    car_node.getField("translation").setSFVec3f(spawn)
+    car_node.getField("rotation").setSFRotation([0, 1, 0, 0])
+    try:
+        car_node.resetPhysics()
+    except AttributeError:
+        v = car_node.getField("velocity")
+        if v: v.setSFVec3f([0, 0, 0])
+        av = car_node.getField("angularVelocity")
+        if av: av.setSFVec3f([0, 0, 0])
+
+def delete_old_path():
+    for name in ["PATH", "DRIVE_PATH"]:
+        n = sup.getFromDef(name)
+        if n:
+            n.remove()
+            print(f"[path_drawer] Removed old node DEF {name}")
+
+def create_path_shape(base_height):
+    root_children = sup.getRoot().getField("children")
+    r, g, b = LINE_COLOR
+    h = base_height + FLOAT_HEIGHT
+
+    p1 = [0, 0, 0]
+    p2 = [0, 0, 0]
+    p1[UP_I] = h
+    p2[UP_I] = h
+    p2[DIFF_I] = 0.1
+
+    shape_str = f"""
+DEF DRIVE_PATH Shape {{
+  appearance Appearance {{
+    material Material {{
+      diffuseColor {r} {g} {b}
+      emissiveColor {r} {g} {b}
+      ambientIntensity 1
+    }}
+  }}
+  geometry IndexedLineSet {{
+    coord Coordinate {{
+      point [
+        {p1[0]} {p1[1]} {p1[2]},
+        {p2[0]} {p2[1]} {p2[2]}
+      ]
+    }}
+    coordIndex [ 0, 1, -1 ]
+  }}
+  castShadows FALSE
+  isPickable FALSE
+}}
+"""
+    root_children.importMFNodeFromString(-1, shape_str)
+    return root_children.getMFNode(root_children.getCount() - 1)
+
+def path_fields_from_shape(shape_node):
+    ils_node = shape_node.getField("geometry").getSFNode()
+    coord_node = ils_node.getField("coord").getSFNode()
+    return coord_node.getField("point"), ils_node.getField("coordIndex")
+
+def add_height_offset(p, base_height):
+    q = list(p)
+    q[UP_I] = base_height + FLOAT_HEIGHT
+    return q
+
+def dist(a, b):
+    return math.sqrt((a[0]-b[0])**2 + (a[1]-b[1])**2 + (a[2]-b[2])**2)
+
+# === 初始化 ===
+car = get_node(CAR_DEF)
+parking = get_node(PARKING_DEF)
+
+base_height = 0.0
+if parking:
+    base_height = get_translation(parking)[UP_I]
+print(f"[path_drawer] Base ground height = {base_height}")
+
+if RANDOM_SPAWN and car and parking:
+    center = get_translation(parking)
+    spawn = random_spawn_around(center, AREA_SIZE)
+    spawn[UP_I] = base_height
+    reset_car_pose(car, spawn)
+    print(f"[path_drawer] Spawn at {spawn}")
+
+delete_old_path()
+path_shape = create_path_shape(base_height)
+point_field, index_field = path_fields_from_shape(path_shape)
+
+last_pos = None
+point_count = 2
+path_data = []
+
+if car:
+    p = add_height_offset(get_translation(car), base_height)
+    point_field.setMFVec3f(0, p)
+    point_field.setMFVec3f(1, p)
+    last_pos = p
+    path_data.append(p)
+
+# === 主循环 ===
+while sup.step(TIME_STEP) != -1:
+    if not car:
+        continue
+    current = get_translation(car)
+    current = add_height_offset(current, base_height)
+    if last_pos is None or dist(current, last_pos) >= MIN_POINT_GAP:
+        point_field.insertMFVec3f(-1, current)
+        if index_field.getCount() > 0:
+            index_field.removeMF(index_field.getCount() - 1)
+        index_field.insertMFInt32(-1, point_count)
+        index_field.insertMFInt32(-1, -1)
+        point_count += 1
+        last_pos = current
+        path_data.append(current)
+
+# === 仿真结束后写入CSV ===
+with open(CSV_FILE, "w", newline="", encoding="utf-8") as f:
+    writer = csv.writer(f)
+    writer.writerow(["x", "y", "z"])
+    writer.writerows(path_data)
+
+print(f"[path_drawer] ✅ Saved {len(path_data)} points to {CSV_FILE}")
